@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+skyfield>=1.48
+pyinstaller>=6.6,<7

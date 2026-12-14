@@ -1,0 +1,89 @@
+name: Build apps
+
+# Builds the Windows .exe, both macOS apps and the Linux program on GitHub's machines.
+# Run it by hand (Actions tab > Build apps > Run workflow), or push a tag like v1.0.0
+# to also publish the files on the Releases page.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows-x64 }
+          - { os: macos-14, name: macOS-AppleSilicon }
+          - { os: macos-15-intel, name: macOS-Intel }
+          - { os: ubuntu-22.04, name: Linux-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libfontconfig1 libdbus-1-3 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+      - run: pip install -r requirements-dev.txt
+      - name: Test
+        run: python -m pytest -q
+      - name: Build
+        run: pyinstaller --noconfirm packaging/satpass.spec
+
+      - name: Check and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\SatPassPlanner.exe -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Self test failed with code $($p.ExitCode)" }
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item dist\SatPassPlanner.exe out\SatPassPlanner-${{ matrix.name }}.exe
+
+      - name: Check and package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          "dist/SatPass Planner.app/Contents/MacOS/SatPassPlanner" --selftest
+          mkdir out
+          ditto -c -k --keepParent "dist/SatPass Planner.app" out/SatPassPlanner-${{ matrix.name }}.zip
+
+      - name: Check and package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          QT_QPA_PLATFORM=offscreen dist/SatPassPlanner --selftest
+          mkdir -p out pkg/SatPassPlanner
+          cp dist/SatPassPlanner assets/icon.png packaging/install-linux.sh pkg/SatPassPlanner/
+          chmod +x pkg/SatPassPlanner/SatPassPlanner pkg/SatPassPlanner/install-linux.sh
+          tar -czf out/SatPassPlanner-${{ matrix.name }}.tar.gz -C pkg SatPassPlanner
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
