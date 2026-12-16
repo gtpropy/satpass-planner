@@ -574,7 +574,7 @@ class ResultsPage(Page):
         sat = next((s for s in self.result.satellites if s.norad == p.norad and s.name == p.satellite), None)
         if sat:
             times = np.linspace(p.aos.timestamp(), p.los.timestamp(), 120)
-            view = look(sat.satrec, self.result.station, times)
+            view = look(sat.sky, self.result.station, times)
             self.sky.set_track(view.azimuth, view.elevation)
         ctx = context(self.result)
         skip = {"Date", "Day", "Satellite"}

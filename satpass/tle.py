@@ -14,11 +14,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sgp4.api import Satrec
+from skyfield.api import EarthSatellite
 
 from . import __version__
+from .orbit import EARTH_RADIUS, TIMESCALE
 
 MU_EARTH = 398600.4418  # km^3/s^2
-EARTH_RADIUS = 6378.137  # km
 # CelesTrak only refreshes data every 2 hours and blocks clients that re-download sooner.
 CACHE_FRESH_SECONDS = 2 * 3600
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
@@ -33,8 +34,12 @@ class Satellite:
     name: str
     line1: str
     line2: str
-    satrec: Satrec = field(repr=False)
+    sky: EarthSatellite = field(repr=False)
     checksum_ok: bool = True
+
+    @property
+    def satrec(self) -> Satrec:
+        return self.sky.model  # the raw orbit values inside Skyfield
 
     @property
     def norad(self) -> str:
@@ -120,15 +125,15 @@ def parse_tle(text: str) -> list[Satellite]:
                 name = name[2:].strip()
         name = name or f"NORAD {l1[2:7].strip()}"
         try:
-            satrec = Satrec.twoline2rv(l1, l2)
+            sky = EarthSatellite(l1, l2, name, TIMESCALE)
         except ValueError as exc:
             raise TLEError(f"Could not read the TLE for {name}: {exc}") from exc
-        if not satrec.no_kozai > 0:
+        if not sky.model.no_kozai > 0:
             raise TLEError(f"The TLE for {name} has no usable mean motion.")
         if (l1, l2) not in seen:
             seen.add((l1, l2))
             ok = _checksum_ok(l1) and _checksum_ok(l2)
-            satellites.append(Satellite(name, l1, l2, satrec, ok))
+            satellites.append(Satellite(name, l1, l2, sky, ok))
         i += 2
     if not satellites:
         first = lines[0][:120] if lines else "(empty)"

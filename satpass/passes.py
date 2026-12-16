@@ -1,22 +1,23 @@
-"""Find satellite overpasses and measure everything about each one."""
+"""Find satellite overpasses (with Skyfield) and measure everything about each one."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Callable
 
 import numpy as np
 
-from .orbit import C_KM_S, GroundStation, Look, is_sunlit, look, subpoint, sun_elevation
+from .orbit import (C_KM_S, GroundStation, ground, is_sunlit, look, sun_elevation, to_time,
+                    to_unix)
 from .tle import Satellite
 
 COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
            "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]  # fmt: skip
-CHUNK = 100_000  # samples per propagation batch
+CHUNK = 50_000  # instants per Skyfield call
+SAMPLES = 41  # points measured along each pass
 EDGE_PADDING = 86400.0  # search beyond the window so passes are never cut in half
-GOLDEN = (math.sqrt(5) - 1) / 2
 MAX_DAYS = 370
 
 
@@ -127,173 +128,142 @@ def _local_midnight(day: date, tz: tzinfo) -> float:
     return datetime.combine(day, time(), tzinfo=tz).timestamp()
 
 
-def _bisect(satrec, station, below: float, above: float, threshold: float) -> float:
-    """Time where elevation crosses the threshold, between a time below and a time above it."""
-    for _ in range(20):
-        times = np.linspace(below, above, 9)
-        el = look(satrec, station, times).elevation
-        higher = np.nonzero(el > threshold)[0]
-        if len(higher) == 0:
-            return above
-        i = max(int(higher[0]), 1)
-        below, above = times[i - 1], times[i]
-        if abs(above - below) < 0.05:
-            break
-    return (below + above) / 2
-
-
-def _peak(satrec, station, lo: float, hi: float) -> tuple[float, float]:
-    """Golden-section search for the highest elevation between lo and hi."""
-    def el(t):
-        return float(look(satrec, station, t).elevation[0])
-
-    a, b = lo, hi
-    c, d = b - GOLDEN * (b - a), a + GOLDEN * (b - a)
-    fc, fd = el(c), el(d)
-    while b - a > 0.2:
-        if fc > fd:
-            b, d, fd = d, c, fc
-            c = b - GOLDEN * (b - a)
-            fc = el(c)
-        else:
-            a, c, fc = c, d, fd
-            d = a + GOLDEN * (b - a)
-            fd = el(d)
-    t = (a + b) / 2
-    return t, el(t)
-
-
 def _find_windows(sat: Satellite, station: GroundStation, start: float, end: float,
-                  threshold: float, tick: Callable[[float], None]) -> list[tuple]:
+                  threshold: float) -> list[tuple]:
     """Return (aos, tca, los, max_el, partial) tuples in unix seconds."""
-    period = 2 * math.pi / sat.satrec.no_kozai * 60.0
-    step = min(max(period / 240.0, 10.0), 60.0)
-    times = np.arange(start, end + step, step)
-    elevation = np.empty_like(times)
-    for i in range(0, len(times), CHUNK):
-        elevation[i : i + CHUNK] = look(sat.satrec, station, times[i : i + CHUNK]).elevation
-        tick(0.6 * min(1.0, (i + CHUNK) / len(times)))
+    times, events = sat.sky.find_events(
+        station.topos(), to_time(start)[0], to_time(end)[0], altitude_degrees=threshold)
+    stamps = to_unix(times) if len(times) else []
 
-    inner = elevation[1:-1]
-    is_peak = (inner >= elevation[:-2]) & (inner > elevation[2:]) & (inner > threshold - 10)
-    peaks = np.nonzero(is_peak)[0] + 1
-    below = np.nonzero(elevation <= threshold)[0]
+    found: list[tuple] = []  # (aos, culminations, los, partial)
+    aos, peaks, partial = None, [], False
+    # Skyfield reports no "rise" for a pass that is already running when the search starts.
+    if look(sat.sky, station, start).elevation[0] > threshold:
+        aos, partial = start, True
+    for moment, event in zip(stamps, events):
+        if event == 0:
+            aos, peaks, partial = moment, [], False
+        elif event == 1:
+            peaks.append(moment)
+        elif aos is not None:
+            found.append((aos, peaks, moment, partial))
+            aos, peaks = None, []
+    if aos is not None:
+        found.append((aos, peaks, end, True))
+    if not found:
+        return []
 
-    windows: list[list] = []
-    last = len(times) - 1
-    # Passes already running at the edges of the search have no local maximum of their own.
-    candidates = sorted(set(peaks.tolist()) | {i for i in (0, last) if elevation[i] > threshold})
-    for count, i in enumerate(candidates):
-        tick(0.6 + 0.4 * count / max(len(candidates), 1))
-        tca, max_el = _peak(sat.satrec, station, times[max(i - 1, 0)], times[min(i + 1, last)])
-        if elevation[i] > max_el:
-            tca, max_el = float(times[i]), float(elevation[i])
-        if max_el <= threshold:
-            continue
-        if windows and windows[-1][0] <= tca <= windows[-1][2]:
-            if max_el > windows[-1][3]:
-                windows[-1][1], windows[-1][3] = tca, max_el
-            continue
+    # A pass can have several culminations (high orbits): keep the highest.
+    candidates = []
+    for aos, peaks, los, partial in found:
+        extra = np.linspace(aos, los, 500).tolist() if partial else [(aos + los) / 2]
+        candidates.append([t for t in peaks if aos <= t <= los] + extra)
+    elevation = look(sat.sky, station, np.concatenate(candidates)).elevation
 
-        pos = int(np.searchsorted(below, i, side="right"))
-        partial = False
-        # rising edge: last sample at or before the peak that is below the threshold
-        k = int(np.searchsorted(below, i, side="right")) - 1
-        while k >= 0 and times[below[k]] > tca:
-            k -= 1
-        if k >= 0:
-            j = int(below[k])
-            aos = _bisect(sat.satrec, station, times[j], min(times[j + 1], tca), threshold)
-        else:
-            aos, partial = float(times[0]), True
-        # falling edge: first sample after the peak that is below the threshold
-        while pos < len(below) and times[below[pos]] < tca:
-            pos += 1
-        if pos < len(below):
-            j = int(below[pos])
-            los = _bisect(sat.satrec, station, times[j], max(times[j - 1], tca), threshold) \
-                if j > 0 else float(times[0])
-        else:
-            los, partial = float(times[last]), True
-        windows.append([aos, tca, los, max_el, partial])
-    return [tuple(w) for w in windows]
-
-
-def _angle_rate(angles: np.ndarray, step: float) -> float:
-    if len(angles) < 2:
-        return 0.0
-    delta = (np.diff(angles) + 180) % 360 - 180
-    return float(np.max(np.abs(delta)) / step)
+    windows, offset = [], 0
+    for (aos, _, los, partial), times_here in zip(found, candidates):
+        here = elevation[offset : offset + len(times_here)]
+        offset += len(times_here)
+        best = int(np.argmax(here))
+        windows.append((aos, times_here[best], los, float(here[best]), partial))
+    return windows
 
 
 def _doppler_khz(range_rate: float, mhz: float) -> float:
     return -range_rate / C_KM_S * mhz * 1000.0
 
 
-def _describe(sat: Satellite, station: GroundStation, window: tuple, options: Options,
-              tz: tzinfo) -> Pass:
-    aos, tca, los, max_el, partial = window
-    key = np.array([aos, tca, los])
-    at: Look = look(sat.satrec, station, key)
-    lat, lon, alt = subpoint(at.sat_ecef[1])
+def _measure(sat: Satellite, station: GroundStation, unix: np.ndarray,
+             tick: Callable[[float], None]):
+    """Look angles and Earth position for many instants, in batches."""
+    looks, grounds = [], []
+    for i in range(0, len(unix), CHUNK):
+        tick(min(1.0, i / len(unix)))
+        looks.append(look(sat.sky, station, unix[i : i + CHUNK]))
+        grounds.append(ground(sat.sky, unix[i : i + CHUNK]))
 
-    n = int(min(max(math.ceil(los - aos) + 1, 3), 2000))
-    fine_t = np.linspace(aos, los, n)
-    fine = look(sat.satrec, station, fine_t)
-    spacing = (los - aos) / (n - 1) or 1.0
+    def join(parts):
+        return type(parts[0])(
+            **{f.name: np.concatenate([getattr(p, f.name) for p in parts]) for f in fields(parts[0])})
 
-    lit_fine = is_sunlit(fine.sat_ecef, fine_t)
-    sun_fine = sun_elevation(station, fine_t)
-    # Visible to the eye: satellite in sunlight, sky dark, and reasonably above the horizon.
-    visible = bool(np.any(lit_fine & (sun_fine < -6) & (fine.elevation > 10)))
+    return join(looks), join(grounds)
 
-    local = [datetime.fromtimestamp(round(t), timezone.utc).astimezone(tz) for t in key]
-    track: list[TrackPoint] = []
-    if options.track_step > 0:
-        ts = np.arange(math.ceil(aos), los, options.track_step, dtype=float)
-        ts = np.unique(np.concatenate([[aos], ts, [los]]).round())
-        tr = look(sat.satrec, station, ts)
-        lit = is_sunlit(tr.sat_ecef, ts)
+
+def _describe(sat: Satellite, station: GroundStation, windows: list[tuple], options: Options,
+              tz: tzinfo, tick: Callable[[float], None]) -> list[Pass]:
+    if not windows:
+        return []
+    # All instants of all passes are computed together: much faster than one pass at a time.
+    blocks = []
+    for aos, tca, los, _, _ in windows:
+        track_times = []
+        if options.track_step > 0:
+            steps = np.arange(math.ceil(aos), los, options.track_step, dtype=float)
+            track_times = np.unique(np.concatenate([[aos], steps, [los]]).round())
+        blocks.append((np.array([aos, tca, los, tca - 0.5, tca + 0.5]), np.linspace(aos, los, SAMPLES),
+                       np.asarray(track_times, dtype=float)))
+    unix = np.concatenate([part for block in blocks for part in block])
+    view, earth = _measure(sat, station, unix, tick)
+    lit = is_sunlit(earth.xyz, unix)
+    sun = sun_elevation(station, unix)
+
+    def local(t: float) -> datetime:
+        return datetime.fromtimestamp(round(float(t)), timezone.utc).astimezone(tz)
+
+    passes, start = [], 0
+    for (aos, tca, los, max_el, partial), (key, samples, track_times) in zip(windows, blocks):
+        start_of_pass = start
+        rise, top, setting = start, start + 1, start + 2
+        fine = slice(start + len(key), start + len(key) + len(samples))
+        tail = slice(fine.stop, fine.stop + len(track_times))
+        start = tail.stop
+
+        # Visible to the eye: satellite in sunlight, sky dark, and reasonably above the horizon.
+        visible = bool(np.any(lit[fine] & (sun[fine] < -6) & (view.elevation[fine] > 10)))
         track = [
             TrackPoint(
-                datetime.fromtimestamp(float(t), timezone.utc).astimezone(tz),
-                float(tr.azimuth[i]), float(tr.elevation[i]), float(tr.range_km[i]),
-                float(tr.range_rate[i]), _doppler_khz(float(tr.range_rate[i]), options.downlink_mhz),
-                bool(lit[i]),
+                local(unix[i]), float(view.azimuth[i]), float(view.elevation[i]),
+                float(view.range_km[i]), float(view.range_rate[i]),
+                _doppler_khz(float(view.range_rate[i]), options.downlink_mhz), bool(lit[i]),
             )
-            for i, t in enumerate(ts)
+            for i in range(tail.start, tail.stop)
         ]
-
-    return Pass(
-        satellite=sat.name,
-        norad=sat.norad,
-        intl_designator=sat.intl_designator,
-        aos=local[0],
-        tca=local[1],
-        los=local[2],
-        max_elevation=max_el,
-        aos_azimuth=float(at.azimuth[0]),
-        tca_azimuth=float(at.azimuth[1]),
-        los_azimuth=float(at.azimuth[2]),
-        aos_range=float(at.range_km[0]),
-        tca_range=float(at.range_km[1]),
-        los_range=float(at.range_km[2]),
-        tca_range_rate=float(at.range_rate[1]),
-        altitude_km=alt,
-        sub_latitude=lat,
-        sub_longitude=lon,
-        aos_doppler_khz=_doppler_khz(float(at.range_rate[0]), options.downlink_mhz),
-        los_doppler_khz=_doppler_khz(float(at.range_rate[2]), options.downlink_mhz),
-        max_az_rate=_angle_rate(fine.azimuth, spacing),
-        max_el_rate=_angle_rate(fine.elevation, spacing),
-        direction="Northbound" if at.sat_velocity[1][2] > 0 else "Southbound",
-        sunlit=bool(is_sunlit(at.sat_ecef[1:2], key[1:2])[0]),
-        sun_elevation=float(sun_elevation(station, key[1:2])[0]),
-        visible=visible,
-        tle_age_days=(tca - sat.epoch.timestamp()) / 86400.0,
-        continuous=partial,
-        track=track,
-    )
+        # Azimuth speed: the instantaneous value is meaningless straight overhead (it tends to
+        # infinity), so near the zenith use the change over one second at the highest point.
+        overhead_turn = abs((view.azimuth[start_of_pass + 4] - view.azimuth[start_of_pass + 3] + 180) % 360 - 180)
+        low = view.elevation[fine] < 80
+        az_rate = max(float(overhead_turn), float(np.abs(view.azimuth_rate[fine][low]).max(initial=0.0)))
+        passes.append(Pass(
+            satellite=sat.name,
+            norad=sat.norad,
+            intl_designator=sat.intl_designator,
+            aos=local(aos),
+            tca=local(tca),
+            los=local(los),
+            max_elevation=max_el,
+            aos_azimuth=float(view.azimuth[rise]),
+            tca_azimuth=float(view.azimuth[top]),
+            los_azimuth=float(view.azimuth[setting]),
+            aos_range=float(view.range_km[rise]),
+            tca_range=float(view.range_km[top]),
+            los_range=float(view.range_km[setting]),
+            tca_range_rate=float(view.range_rate[top]),
+            altitude_km=float(earth.altitude_km[top]),
+            sub_latitude=float(earth.latitude[top]),
+            sub_longitude=float(earth.longitude[top]),
+            aos_doppler_khz=_doppler_khz(float(view.range_rate[rise]), options.downlink_mhz),
+            los_doppler_khz=_doppler_khz(float(view.range_rate[setting]), options.downlink_mhz),
+            max_az_rate=az_rate,
+            max_el_rate=float(np.abs(view.elevation_rate[fine]).max()),
+            direction="Northbound" if earth.northward[top] else "Southbound",
+            sunlit=bool(lit[top]),
+            sun_elevation=float(sun[top]),
+            visible=visible,
+            tle_age_days=(tca - sat.epoch.timestamp()) / 86400.0,
+            continuous=partial,
+            track=track,
+        ))
+    return passes
 
 
 @dataclass
@@ -337,7 +307,7 @@ def predict(satellites: list[Satellite], station: GroundStation, options: Option
                 progress((index + fraction) / len(satellites), f"Calculating {name}...")
 
         tick(0.0)
-        errors = look(sat.satrec, station, np.linspace(begin, end, 500)).error
+        errors = look(sat.sky, station, np.linspace(begin, end, 200)).error
         if np.any(errors):
             warnings.append(
                 f"{sat.name}: the orbit model fails for part of this period "
@@ -353,28 +323,26 @@ def predict(satellites: list[Satellite], station: GroundStation, options: Option
             warnings.append(f"{sat.name}: TLE checksum is wrong - check the data was copied correctly.")
 
         windows = _find_windows(sat, station, begin - EDGE_PADDING, end + EDGE_PADDING,
-                                options.min_elevation, tick)
-        found = 0
+                                options.min_elevation)
+        tick(0.5)
+        wanted = []
         for window in windows:
-            aos, _, _, max_el, partial = window
+            aos, tca, los, max_el, partial = window
             if not begin <= aos < end:
-                if not (partial and aos < begin < window[2]):
+                if not (partial and aos < begin < los):
                     continue
-                window = (begin, min(max(window[1], begin), end), min(window[2], end), *window[3:])
+                window = (begin, min(max(tca, begin), end), min(los, end), max_el, partial)
             if max_el < options.min_max_elevation:
                 continue
-            tick(1.0)
-            item = _describe(sat, station, window, options, tz)
-            if options.visible_only and not item.visible:
-                continue
-            passes.append(item)
-            found += 1
+            wanted.append(window)
             if partial:
                 warnings.append(
                     f"{sat.name}: stays above {options.min_elevation:g} deg for longer than the "
                     "search period (geostationary or similar), so AOS/LOS are period limits."
                 )
-        if not found and not windows:
+        items = _describe(sat, station, wanted, options, tz, lambda f: tick(0.5 + 0.5 * f))
+        passes += [p for p in items if p.visible or not options.visible_only]
+        if not windows:
             warnings.append(f"{sat.name}: never rises above {options.min_elevation:g} deg here.")
 
     passes.sort(key=lambda p: (p.aos, p.satellite))

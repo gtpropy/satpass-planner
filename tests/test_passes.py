@@ -1,68 +1,73 @@
-"""Check our pass finder against Skyfield, an independent implementation."""
+"""Check the Skyfield-based pass finder against independently written orbit math."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pytest
-from skyfield.api import EarthSatellite, load, wgs84
 
-from satpass.orbit import GroundStation
+from satpass.orbit import GroundStation, ground, to_time, to_unix
 from satpass.passes import Options, predict
 from satpass.tle import TLEError, load_tle_file, normalise_source, parse_tle
 
+from . import reference_math
+
 DATA = Path(__file__).parent / "data" / "spnex.tle"
 STATIONS = [(27.7172, 85.3240, 1400), (69.65, 18.96, 10), (-33.87, 151.21, 30), (0.0, -78.5, 2850)]
-
-
-def skyfield_passes(sat, station, start, end, threshold):
-    ts = load.timescale()
-    body = EarthSatellite(sat.line1, sat.line2, sat.name, ts)
-    place = wgs84.latlon(station.latitude, station.longitude, station.altitude_m)
-    times, events = body.find_events(place, ts.from_datetime(start), ts.from_datetime(end),
-                                     altitude_degrees=threshold)
-    out, current = [], {}
-    for t, e in zip(times, events):
-        if e == 0:
-            current = {"aos": t.utc_datetime()}
-        elif e == 1 and current:
-            alt = (body - place).at(t).altaz()[0].degrees
-            current["max"] = max(current.get("max", -90), alt)
-        elif e == 2 and current:
-            current["los"] = t.utc_datetime()
-            out.append(current)
-            current = {}
-    return out
+STEP = 5.0  # seconds between brute force samples
 
 
 @pytest.mark.parametrize("lat,lon,alt", STATIONS)
 @pytest.mark.parametrize("threshold", [0.0, 10.0])
-def test_matches_skyfield(lat, lon, alt, threshold):
+def test_matches_independent_math(lat, lon, alt, threshold):
     sat = load_tle_file(DATA)[-1]
-    station = GroundStation(lat, lon, alt)
-    result = predict([sat], station, Options(date(2026, 12, 14), 20, threshold), timezone.utc)
-    start = datetime(2026, 12, 14, tzinfo=timezone.utc)
-    reference = skyfield_passes(sat, station, start - timedelta(hours=1),
-                                start + timedelta(days=20, hours=1), threshold)
-    reference = [r for r in reference if start <= r["aos"] < start + timedelta(days=20)]
+    result = predict([sat], GroundStation(lat, lon, alt), Options(date(2026, 12, 14), 20, threshold),
+                     timezone.utc)
+    station = reference_math.GroundStation(lat, lon, alt)
 
-    def near(p):
-        return [r for r in reference if abs((p.aos - r["aos"]).total_seconds()) < 60]
+    def elevation(times):
+        return reference_math.look(sat.satrec, station, times).elevation
 
+    # Every reported time and angle must be right according to the other math.
     for p in result.passes:
-        matches = near(p)
-        if not matches:
-            # Only grazing passes may differ between implementations.
-            assert p.max_elevation < threshold + 0.2, p
+        at = elevation([p.aos.timestamp(), p.tca.timestamp(), p.los.timestamp()])
+        assert abs(at[0] - threshold) < 0.3, p
+        assert abs(at[2] - threshold) < 0.3, p
+        assert abs(at[1] - p.max_elevation) < 0.3, p
+        assert 0 < p.max_az_rate <= 180, p
+
+    # And no pass may be missing: compare with brute force sampling.
+    start = datetime(2026, 12, 14, tzinfo=timezone.utc).timestamp()
+    times = np.arange(start, start + 20 * 86400, STEP)
+    above = elevation(times) > threshold
+    rises = times[1:][above[1:] & ~above[:-1]]
+    sets = times[1:][~above[1:] & above[:-1]]
+    assert len(rises) > 10
+    for rise in rises:
+        setting = sets[sets > rise]
+        if not len(setting) or elevation(np.arange(rise, setting[0], 1.0)).max() < threshold + 0.2:
             continue
-        r = matches[0]
-        if p.max_elevation > threshold + 1:
-            assert abs((p.aos - r["aos"]).total_seconds()) <= 3
-            assert abs((p.los - r["los"]).total_seconds()) <= 3
-            assert abs(p.max_elevation - r["max"]) < 0.1
-    for r in reference:
-        if r["max"] > threshold + 0.2:
-            assert any(abs((p.aos - r["aos"]).total_seconds()) < 60 for p in result.passes), r
+        assert any(abs(p.aos.timestamp() - rise) <= STEP + 3 for p in result.passes), rise
+
+
+def test_matches_sample_schedule():
+    """First rows of a schedule supplied for OBJECT J near Kathmandu."""
+    sample = [("09:55:59", "10:06:04", 13.9), ("11:29:59", "11:41:05", 25.3),
+              ("22:06:18", "22:18:09", 55.8), ("23:43:12", "23:50:47", 5.5)]  # fmt: skip
+    result = predict([load_tle_file(DATA)[-1]], GroundStation(27.7172, 85.3240, 1400),
+                     Options(date(2026, 12, 14), 1), ZoneInfo("Asia/Kathmandu"))
+    assert len(result.passes) == len(sample)
+    for p, (aos, los, peak) in zip(result.passes, sample):
+        for got, want in ((p.aos, aos), (p.los, los)):
+            expected = datetime.fromisoformat(f"2026-12-14T{want}+05:45")
+            assert abs((got - expected).total_seconds()) <= 5
+        assert abs(p.max_elevation - peak) < 0.3
+
+
+def test_time_conversion_keeps_leap_seconds():
+    stamps = [0.0, 1_000_000_000.0, 1_797_000_000.0]
+    assert to_unix(to_time(stamps)) == pytest.approx(stamps, abs=1e-3)
 
 
 def test_all_satellites_and_day_numbering():
@@ -83,10 +88,7 @@ def test_geostationary_is_reported_as_continuous():
         "2 99999   0.0100   0.0000 0001000   0.0000   0.0000  1.00270000    10\n"
     )
     # Put the station right below wherever this satellite sits.
-    from satpass.orbit import propagate_ecef, subpoint
-
-    r, _, _ = propagate_ecef(geo[0].satrec, geo[0].epoch.timestamp())
-    lon = subpoint(r[0])[1]
+    lon = float(ground(geo[0].sky, geo[0].epoch.timestamp()).longitude[0])
     result = predict(geo, GroundStation(0, lon), Options(date(2026, 12, 14), 2), timezone.utc)
     assert len(result.passes) == 1 and result.passes[0].continuous
 

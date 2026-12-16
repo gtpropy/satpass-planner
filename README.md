@@ -49,7 +49,7 @@ A program can only be built on the system it is for, so GitHub Actions builds al
 (`.github/workflows/build.yml`). Pushing a tag publishes a new release:
 
 ```bash
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.1.1 && git push origin v1.1.1
 ```
 
 To build on your own machine (makes a program for that system only):
@@ -82,8 +82,9 @@ The programs are not code-signed, so the system warns once.
 
 ## Accuracy
 
-The pass finder is tested against [Skyfield](https://rhodesmill.org/skyfield/) at four latitudes:
-AOS and LOS agree within 3 seconds and peak elevation within 0.1 degrees. The bigger error is the
+Satellite tracking uses [Skyfield](https://rhodesmill.org/skyfield/) (SGP4). The tests check its
+results against separately written orbit math at four latitudes: elevation at every reported AOS,
+peak and LOS agrees within 0.3 degrees and no pass is missed. The bigger error is the
 TLE itself: it is good to seconds for a few days and can drift by minutes after a couple of weeks.
 Download a fresh TLE before an important pass.
 

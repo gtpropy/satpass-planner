@@ -320,7 +320,7 @@ def story():
                  "<b>Calculate passes</b> starts the work. A progress bar appears with a <b>Cancel</b> button.")]
     s += box("A period longer than about 2 weeks is possible, but TLE accuracy falls with time. See "
              "chapter 9.")
-    s += box("A year with nine satellites finds about 15,000 passes and takes roughly 20 seconds to calculate. "
+    s += box("A year with nine satellites finds about 15,000 passes and takes roughly 30 seconds to calculate. "
              "The PDF for that is large; very long periods leave the PDF detail section out and keep "
              "everything in Excel.", "warn")
     s.append(PageBreak())
@@ -401,9 +401,9 @@ def story():
 
     # ---------------------------------------------------------------- Accuracy
     s += [p("9. How accurate are the times?", H1),
-          p("The calculation uses the standard SGP4 model that satellite trackers use. Its answers were "
-            "compared with an independent program (Skyfield) at four places on Earth: rise and set times "
-            "agreed within 3 seconds and the highest angle within 0.1 degree."),
+          p("Satellite positions come from <b>Skyfield</b>, a widely used astronomy library, with the standard "
+            "SGP4 orbit model. Its results were checked against separately written orbit calculations at "
+            "four places on Earth, and agreed closely."),
           p("The real limit is the TLE itself. It describes the orbit on one date and slowly goes out of date "
             "as drag and manoeuvres change the orbit. Each row has a <b>Time reliability</b> rating:"),
           grid([["Rating", "TLE age at the pass", "What to expect"],

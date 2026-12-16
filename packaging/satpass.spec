@@ -16,9 +16,9 @@ ICON = os.path.join(ROOT, "assets", "icon.png")
 a = Analysis(
     [os.path.join(ROOT, "run.py")],
     pathex=[ROOT],
-    datas=[(ICON, "assets")] + collect_data_files("tzdata") + collect_data_files("certifi"),
+    datas=[(ICON, "assets")] + collect_data_files("tzdata") + collect_data_files("certifi") + collect_data_files("skyfield"),
     hiddenimports=collect_submodules("tzdata"),
-    excludes=["tkinter", "pytest", "skyfield", "matplotlib", "IPython"],
+    excludes=["tkinter", "pytest", "matplotlib", "IPython"],
 )
 pyz = PYZ(a.pure)
 

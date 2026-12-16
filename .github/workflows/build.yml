@@ -65,6 +65,7 @@ jobs:
           cp dist/SatPassPlanner assets/icon.png packaging/install-linux.sh pkg/SatPassPlanner/
           chmod +x pkg/SatPassPlanner/SatPassPlanner pkg/SatPassPlanner/install-linux.sh
           tar -czf out/SatPassPlanner-${{ matrix.name }}.tar.gz -C pkg SatPassPlanner
+          cp manual.pdf out/
 
       - uses: actions/upload-artifact@v7
         with:
