@@ -16,6 +16,8 @@ Get the ready-made program from the [Releases page](https://github.com/gtpropy/s
 
 See [first start](#first-start-of-an-unsigned-program) for the one-time security warning.
 
+Full instructions with screenshots: [manual.pdf](manual.pdf).
+
 ## Use it
 
 1. **Satellites** - paste a link such as
